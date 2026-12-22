@@ -50,3 +50,41 @@ docker run -d --rm --name payments --network shop payments:dev
 docker run -d --rm --name orders --network shop -e PAYMENTS_URL=http://payments:8001 -p 8000:8000 orders:dev
 curl -s -X POST localhost:8000/orders -H 'content-type: application/json' -d '{"item":"book","amount":20}'
 ```
+
+## CI: tested, scanned, signed images ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))
+**Problem:** an image is code that will run in the cluster. Without checks, nobody can say what's in it, whether it has known holes, or who built it.
+**Decision:** GitHub Actions builds every change the same way, blocks risky images, and signs what it ships, with no stored passwords or keys.
+
+| Stage | Runs on | What it proves |
+|---|---|---|
+| `test` (pytest, both services in parallel) | every PR + `main` | the code works |
+| build with the golden-path Dockerfile | every PR + `main` | the image builds the same way every time |
+| **Trivy gate** (fixable HIGH/CRITICAL → fail) | every PR + `main` | no known, fixable serious holes ship |
+| push to GHCR (`ghcr.io/codeddamian/orders`, `…/payments`) | `main` only | images come only from reviewed code |
+| SBOM (syft, SPDX) | `main` only | we know every package inside |
+| **cosign keyless** sign + SBOM attestation, by digest | `main` only | anyone can check it was built by this workflow on `main` |
+
+Safety built in: every action pinned to a full commit SHA, least-privilege permissions (only the image job may push or sign),
+`GITHUB_TOKEN` + OIDC instead of stored secrets, scan **before** push, sign the **digest** (tags can move). `main` is protected: PR + all 4 checks green.
+
+### Proof: the pipeline is green
+The `main` run after merging PR #2: tests, then both images, in 2m 13s.
+![CI run on main: test and image jobs green](docs/images/ci-run.png)
+
+Every step of `image (orders)`: build, Trivy gate, push, SBOM, sign. The actions show as pinned SHAs.
+![Steps of the image job](docs/images/ci-image-steps.png)
+
+The run summary gives the exact image digest and the command to verify it.
+![Run summary with image digest and verify command](docs/images/ci-summary.png)
+
+### Proof: the signature is real, and only our workflow passes
+With no login, `cosign verify` checks the image against this repo's workflow on `main`. The signature, the public transparency log (Rekor) and the certificate all check out.
+![cosign verify passes](docs/images/cosign-verify.png)
+
+The same image checked against a different identity (`someone-else/repo`) is **rejected**. The certificate says who really built it.
+In Phase 6, Kyverno runs this check in the cluster and refuses unsigned images.
+![cosign verify with the wrong identity fails](docs/images/cosign-wrong-identity.png)
+
+### How it reaches the cluster
+CI stops at "signed image in GHCR"; it never gets cluster credentials. The [paved-roads](https://github.com/codeddamian/paved-roads) GitOps repo
+pins each image by digest, and Argo CD deploys it. Today the digest is updated by a PR; next it will be opened automatically.
