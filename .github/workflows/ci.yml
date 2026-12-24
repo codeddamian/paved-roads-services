@@ -25,6 +25,28 @@ jobs:
       fail-fast: false
       matrix:
         service: [orders, payments]
+    # A real, throwaway Postgres so orders' tests also run against the database it uses in production.
+    # (payments ignores it.) Same major version as the shop-db cluster; pinned by digest like everything else.
+    services:
+      postgres:
+        image: postgres:18.4-trixie@sha256:a02db8cac496f15b094798a38254f14d6e00741f709360e5e00bb6668ea31636
+        env:
+          POSTGRES_USER: shop
+          POSTGRES_PASSWORD: ci-only-throwaway   # not a secret: a disposable database that lives for one CI job
+          POSTGRES_DB: shop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U shop"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGUSER: shop
+      PGPASSWORD: ci-only-throwaway
+      PGDATABASE: shop
     defaults:
       run:
         working-directory: ${{ matrix.service }}
@@ -38,7 +60,7 @@ jobs:
           python-version: "3.13"
           working-directory: ${{ matrix.service }}
       - name: Run tests
-        run: uv run --frozen pytest -q
+        run: uv run --frozen pytest -q -rs   # -rs: print why any test was skipped
 
   image:
     name: image (${{ matrix.service }})
