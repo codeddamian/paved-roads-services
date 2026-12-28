@@ -178,3 +178,59 @@ jobs:
             echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # 4. Main only: propose the release. A GitHub App (least privilege: Contents + Pull requests on
+      #    paved-roads only, 1-hour token) opens a PR there with the exact digest pushed and signed above.
+      #    Merging that PR is the release approval; paved-roads' required verify-images check runs on it.
+      #    Post-mortem 2026-12-22, action item 2: digests are never typed by hand again.
+      - name: Get a short-lived token for paved-roads (GitHub App)
+        if: env.PUBLISH == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: codeddamian
+          repositories: paved-roads
+
+      - name: Check out paved-roads
+        if: env.PUBLISH == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: codeddamian/paved-roads
+          token: ${{ steps.app-token.outputs.token }}
+          path: gitops
+
+      - name: Open the release PR in paved-roads
+        if: env.PUBLISH == 'true'
+        working-directory: gitops
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          SERVICE: ${{ matrix.service }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BOT_NAME: paved-roads-release-bot[bot]
+          BOT_EMAIL: 374688901+paved-roads-release-bot[bot]@users.noreply.github.com
+        run: |
+          set -euo pipefail
+          short="${SHA::7}"
+          branch="release/${SERVICE}-${short}"
+          file="apps/shop/${SERVICE}.yaml"
+          # Replace only the digest; sed keeps comments and formatting exactly as they are.
+          sed -i -E "s#(image: ghcr.io/codeddamian/${SERVICE})@sha256:[0-9a-f]{64}#\1@${DIGEST}#" "$file"
+          if git diff --quiet; then
+            echo "paved-roads already runs ${DIGEST}; nothing to release."; exit 0
+          fi
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            echo "Branch ${branch} already exists (re-run?); not opening a second PR."; exit 0
+          fi
+          git config user.name "$BOT_NAME"
+          git config user.email "$BOT_EMAIL"
+          git switch -c "$branch"
+          git commit -am "Release ${SERVICE} ${short}"
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" \
+            --title "Release ${SERVICE} ${short}" \
+            --body "Image \`ghcr.io/codeddamian/${SERVICE}@${DIGEST}\` was built, scanned (Trivy), pushed and signed (cosign) by ${RUN_URL} from codeddamian/paved-roads-services@${SHA}. Merge to deploy."
+          echo "Release PR opened for ${SERVICE} (${short}) → ${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
